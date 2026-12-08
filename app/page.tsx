@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { getSupabase, type Car } from "@/lib/supabase";
+import { getSupabase, type Booking, type Car } from "@/lib/supabase";
 
 const TYPE_EMOJI: Record<string, string> = {
   MPV: "🚐",
@@ -29,32 +29,85 @@ const daysBetween = (a: string, b: string) => {
   return Math.ceil(ms / 86400000);
 };
 
+const toLocalISO = (d: Date) => {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+
+const addDays = (n: number) =>
+  toLocalISO(new Date(Date.now() + n * 86400000));
+
 export default function Home() {
   const supabase = useMemo(() => getSupabase(), []);
   const configured = supabase !== null;
 
+  const [pickup, setPickup] = useState(() => addDays(0));
+  const [returnDate, setReturnDate] = useState(() => addDays(1));
   const [cars, setCars] = useState<Car[]>([]);
+  const [bookings, setBookings] = useState<Booking[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Car | null>(null);
 
-  async function loadCars() {
+  const days = daysBetween(pickup, returnDate);
+  const rangeValid = days > 0;
+
+  async function load() {
     if (!supabase) return;
     setLoading(true);
     setError(null);
-    const { data, error: err } = await supabase
-      .from("cars")
-      .select("*")
-      .order("price_per_day", { ascending: true });
-    if (err) setError(err.message);
-    else setCars(data ?? []);
-    setLoading(false);
+    try {
+      const carsRes = supabase
+        .from("cars")
+        .select("*")
+        .order("price_per_day", { ascending: true });
+      const valid = daysBetween(pickup, returnDate) > 0;
+      const bookRes = valid
+        ? supabase
+            .from("bookings")
+            .select("*")
+            .eq("status", "confirmed")
+            .lt("start_date", returnDate)
+            .gt("end_date", pickup)
+        : Promise.resolve({ data: [], error: null });
+      const [carsData, bookData] = await Promise.all([carsRes, bookRes]);
+      if (carsData.error) throw new Error(carsData.error.message);
+      if (bookData.error) throw new Error((bookData.error as { message: string }).message);
+      setCars(carsData.data ?? []);
+      setBookings((bookData.data as Booking[]) ?? []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load data.");
+    } finally {
+      setLoading(false);
+    }
   }
 
   useEffect(() => {
-    loadCars();
+    load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [pickup, returnDate]);
+
+  const bookedIds = useMemo(
+    () => new Set(bookings.map((b) => b.car_id)),
+    [bookings]
+  );
+
+  function changePickup(v: string) {
+    setPickup(v);
+    if (v && v >= returnDate) setReturnDate(addDaysFrom(v, 1));
+  }
+
+  function badgeInfo(car: Car) {
+    if (!rangeValid) return { text: "Fix your dates", off: true };
+    if (!car.is_available) return { text: "Unavailable", off: true };
+    return bookedIds.has(car.id)
+      ? { text: "Booked for your dates", off: true }
+      : { text: "Available for your dates", off: false };
+  }
+
+  const freeCount = cars.filter(
+    (c) => c.is_available && !bookedIds.has(c.id)
+  ).length;
 
   return (
     <div className="container">
@@ -69,10 +122,10 @@ export default function Home() {
       </header>
 
       <section className="hero">
-        <h1>Rent a car in minutes</h1>
+        <h1>Pick your dates, see what&apos;s free</h1>
         <p>
-          Browse our fleet and book instantly. All data lives in Supabase —
-          cars and bookings are stored in its Postgres database.
+          Choose when you need the car — the fleet updates live with real
+          availability for your dates, straight from Supabase.
         </p>
       </section>
 
@@ -91,46 +144,82 @@ export default function Home() {
 
       {error && <div className="error-box">Supabase error: {error}</div>}
 
+      <div className="datebar">
+        <div className="field">
+          <label>Pickup date</label>
+          <input
+            type="date"
+            value={pickup}
+            min={addDays(0)}
+            onChange={(e) => changePickup(e.target.value)}
+          />
+        </div>
+        <div className="field">
+          <label>Return date</label>
+          <input
+            type="date"
+            value={returnDate}
+            min={pickup}
+            onChange={(e) => setReturnDate(e.target.value)}
+          />
+        </div>
+        <div className="summary">
+          {rangeValid ? (
+            <>
+              <b>{days}</b> day{days === 1 ? "" : "s"} ·{" "}
+              {loading ? "…" : <><b>{freeCount}</b> of {cars.length} cars free</>}
+            </>
+          ) : (
+            <span style={{ color: "var(--red)" }}>
+              Return date must be after pickup
+            </span>
+          )}
+        </div>
+      </div>
+
       {loading && configured ? (
-        <div className="empty">Loading cars…</div>
+        <div className="empty">Checking availability…</div>
       ) : (
         <div className="grid">
-          {cars.map((car) => (
-            <div key={car.id} className="card">
-              <div
-                className="visual"
-                style={{
-                  background: TYPE_GRADIENT[car.type] ?? TYPE_GRADIENT.Sedan,
-                }}
-              >
-                {TYPE_EMOJI[car.type] ?? "🚗"}
-              </div>
-              <div className="body">
-                <h3>
-                  {car.make} {car.model}
-                </h3>
-                <div className="meta">
-                  {car.year} · {car.type}
-                </div>
-                <span
-                  className={`badge${car.is_available ? "" : " unavailable"}`}
+          {cars.map((car) => {
+            const badge = badgeInfo(car);
+            return (
+              <div key={car.id} className="card">
+                <div
+                  className="visual"
+                  style={{
+                    background:
+                      TYPE_GRADIENT[car.type] ?? TYPE_GRADIENT.Sedan,
+                  }}
                 >
-                  {car.is_available ? "Available" : "Fully booked"}
-                </span>
-                <div className="price">
-                  {rupiah(car.price_per_day)}{" "}
-                  <small>/ day</small>
+                  {TYPE_EMOJI[car.type] ?? "🚗"}
                 </div>
-                <button
-                  className="btn"
-                  disabled={!car.is_available}
-                  onClick={() => setSelected(car)}
-                >
-                  {car.is_available ? "Book now" : "Unavailable"}
-                </button>
+                <div className="body">
+                  <h3>
+                    {car.make} {car.model}
+                  </h3>
+                  <div className="meta">
+                    {car.year} · {car.type}
+                  </div>
+                  <span
+                    className={`badge${badge.off ? " unavailable" : ""}`}
+                  >
+                    {badge.text}
+                  </span>
+                  <div className="price">
+                    {rupiah(car.price_per_day)} <small>/ day</small>
+                  </div>
+                  <button
+                    className="btn"
+                    disabled={!rangeValid || !car.is_available || bookedIds.has(car.id)}
+                    onClick={() => setSelected(car)}
+                  >
+                    {badge.off ? "Unavailable" : "Book now"}
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
           {!loading && cars.length === 0 && !error && (
             <div className="empty">
               No cars yet — run <code>supabase-schema.sql</code> to seed the
@@ -144,10 +233,12 @@ export default function Home() {
         <BookingModal
           supabase={supabase}
           car={selected}
+          pickup={pickup}
+          returnDate={returnDate}
           onClose={() => setSelected(null)}
           onBooked={() => {
             setSelected(null);
-            loadCars();
+            load();
           }}
         />
       )}
@@ -155,27 +246,34 @@ export default function Home() {
   );
 }
 
+function addDaysFrom(iso: string, n: number) {
+  const d = new Date(iso);
+  d.setDate(d.getDate() + n);
+  return toLocalISO(d);
+}
+
 function BookingModal({
   supabase,
   car,
+  pickup,
+  returnDate,
   onClose,
   onBooked,
 }: {
   supabase: NonNullable<ReturnType<typeof getSupabase>>;
   car: Car;
+  pickup: string;
+  returnDate: string;
   onClose: () => void;
   onBooked: () => void;
 }) {
-  const today = new Date().toISOString().slice(0, 10);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [start, setStart] = useState(today);
-  const [end, setEnd] = useState(today);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reference, setReference] = useState<string | null>(null);
 
-  const days = daysBetween(start, end);
+  const days = daysBetween(pickup, returnDate);
   const total = days > 0 ? days * car.price_per_day : 0;
 
   async function submit() {
@@ -185,7 +283,7 @@ function BookingModal({
       return;
     }
     if (days <= 0) {
-      setError("End date must be after the start date.");
+      setError("Return date must be after the pickup date.");
       return;
     }
     setBusy(true);
@@ -195,10 +293,10 @@ function BookingModal({
         .select("id")
         .eq("car_id", car.id)
         .eq("status", "confirmed")
-        .lt("start_date", end)
-        .gt("end_date", start);
+        .lt("start_date", returnDate)
+        .gt("end_date", pickup);
       if (overlapping && overlapping.length > 0) {
-        setError("This car is already booked for those dates.");
+        setError("This car was just booked for those dates.");
         setBusy(false);
         return;
       }
@@ -208,8 +306,8 @@ function BookingModal({
           car_id: car.id,
           customer_name: name.trim(),
           customer_email: email.trim(),
-          start_date: start,
-          end_date: end,
+          start_date: pickup,
+          end_date: returnDate,
           total_price: total,
           status: "confirmed",
         })
@@ -235,7 +333,8 @@ function BookingModal({
               Reference: <b className="ref">{reference.slice(0, 8)}</b>
             </p>
             <p>
-              {car.make} {car.model} · {start} → {end} · {rupiah(total)}
+              {car.make} {car.model} · {pickup} → {returnDate} ·{" "}
+              {rupiah(total)}
             </p>
             <div className="actions">
               <button className="btn primary" onClick={onBooked}>
@@ -248,7 +347,7 @@ function BookingModal({
             <h2>Book this car</h2>
             <div className="car-line">
               {car.make} {car.model} ({car.year}) ·{" "}
-              {rupiah(car.price_per_day)}/day
+              {pickup} → {returnDate} · {days} day{days === 1 ? "" : "s"}
             </div>
             <div className="field">
               <label>Your name</label>
@@ -266,28 +365,9 @@ function BookingModal({
                 placeholder="budi@example.com"
               />
             </div>
-            <div className="row2">
-              <div className="field">
-                <label>Pickup date</label>
-                <input
-                  type="date"
-                  value={start}
-                  onChange={(e) => setStart(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label>Return date</label>
-                <input
-                  type="date"
-                  value={end}
-                  onChange={(e) => setEnd(e.target.value)}
-                />
-              </div>
-            </div>
             <div className="total">
               <span>
-                {rupiah(car.price_per_day)} × {Math.max(days, 0)} day
-                {days === 1 ? "" : "s"}
+                {rupiah(car.price_per_day)} × {days} day{days === 1 ? "" : "s"}
               </span>
               <b>{rupiah(total)}</b>
             </div>
