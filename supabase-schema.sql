@@ -33,18 +33,22 @@ create table if not exists public.bookings (
 alter table public.cars enable row level security;
 alter table public.bookings enable row level security;
 
+drop policy if exists "cars are publicly readable" on public.cars;
 create policy "cars are publicly readable"
-  on public.cars for select to anon using true;
+  on public.cars for select to anon using (true);
 
+drop policy if exists "bookings are publicly readable" on public.bookings;
 create policy "bookings are publicly readable"
-  on public.bookings for select to anon using true;
+  on public.bookings for select to anon using (true);
 
+drop policy if exists "anyone can create a booking" on public.bookings;
 create policy "anyone can create a booking"
-  on public.bookings for insert to anon with check true;
+  on public.bookings for insert to anon with check (true);
 
 -- ---------- Seed fleet (Indonesian market pricing) ----------
 insert into public.cars (make, model, year, type, price_per_day)
-values
+select make, model, year, type, price_per_day
+from (values
   ('Honda', 'Brio', 2023, 'Hatchback', 300000),
   ('Toyota', 'Avanza', 2022, 'MPV', 350000),
   ('Suzuki', 'Ertiga', 2022, 'MPV', 400000),
@@ -53,4 +57,5 @@ values
   ('Toyota', 'Fortuner', 2022, 'SUV', 950000),
   ('Mitsubishi', 'Pajero Sport', 2022, 'SUV', 900000),
   ('Toyota', 'Alphard', 2023, 'Luxury', 1500000)
-on conflict do nothing;
+) as fleet(make, model, year, type, price_per_day)
+where not exists (select 1 from public.cars);
